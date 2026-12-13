@@ -31,6 +31,7 @@ class _RecordableBleTransport extends BLETransport {
   Object? batteryError;
   Completer<Uint8List>? batteryReadCompleter;
   int batteryReadCount = 0;
+  Object? writeError;
 
   _RecordableBleTransport();
 
@@ -113,6 +114,7 @@ class _RecordableBleTransport extends BLETransport {
         .map((b) => '0x${b.toRadixString(16).toUpperCase()}')
         .join(',');
     operations.add('write:$shortUuid:[$hexData]');
+    if (writeError != null) throw writeError!;
   }
 
   @override
@@ -388,6 +390,84 @@ void main() {
     test('resetTimer sends 0xD0', () async {
       await scale.resetTimer();
       expect(transport.operations.any((op) => op.contains('0xD0')), isTrue);
+    });
+  });
+
+  group('Skale2Scale button notifications', () {
+    late _RecordableBleTransport transport;
+    late Skale2Scale scale;
+
+    setUp(() async {
+      transport = _RecordableBleTransport();
+      scale = Skale2Scale(transport: transport, initStepDelay: Duration.zero);
+      await transport.emitConnectionState(ConnectionState.discovered);
+      await scale.onConnect();
+      transport.operations.clear();
+    });
+
+    test('tare button (0x01) sends the tare command (0x10)', () async {
+      transport.simulateButtonNotification([0x01]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.operations, ['write:ef80:[0x10]']);
+    });
+
+    test('tare button with trailing bytes still tares', () async {
+      transport.simulateButtonNotification([0x01, 0x00, 0x00, 0x00]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.operations, ['write:ef80:[0x10]']);
+    });
+
+    test('each tare button press sends one tare command', () async {
+      transport.simulateButtonNotification([0x01]);
+      transport.simulateButtonNotification([0x01]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.operations, ['write:ef80:[0x10]', 'write:ef80:[0x10]']);
+    });
+
+    test('second button (0x02) sends nothing', () async {
+      transport.simulateButtonNotification([0x02]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.operations, isEmpty);
+    });
+
+    test('empty and unknown button notifications send nothing', () async {
+      for (final data in [
+        <int>[],
+        [0x00],
+        [0x03],
+        [0xFF],
+      ]) {
+        transport.simulateButtonNotification(data);
+      }
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.operations, isEmpty);
+    });
+
+    test(
+      'a failed tare write from the button is not an unhandled error',
+      () async {
+        transport.writeError = StateError('write failed');
+
+        transport.simulateButtonNotification([0x01]);
+        await Future<void>.delayed(Duration.zero);
+
+        expect(transport.operations, ['write:ef80:[0x10]']);
+      },
+    );
+
+    test('tare button press after disconnect sends nothing', () async {
+      await scale.disconnect();
+      transport.operations.clear();
+
+      transport.simulateButtonNotification([0x01]);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(transport.operations, isEmpty);
     });
   });
 

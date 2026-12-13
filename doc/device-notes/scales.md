@@ -124,6 +124,17 @@ acknowledgement and no established upper bound on the delay, so a tare can still
 land late. See "Espresso tare confirmation" in
 [`DeviceManagement.md`](../DeviceManagement.md).
 
+## Skale
+
+While connected, the Skale reports button presses on `0xEF82` instead of acting
+on them, so the app must perform the action. Matching de1app, a first byte of
+`0x01` (tare button) sends the tare command (`0x10` on `0xEF80`). The second
+button (`0x02`) starts or stops espresso in de1app behind its
+`scale_button_starts_espresso` setting; Decaid ignores it. Button tares are
+intentionally not subject to `blockTareDuringShot`, which gates only
+`PUT /api/v1/scale/tare`. This keeps the Skale consistent with scales whose
+buttons tare on the device, which Decaid cannot block.
+
 ## Scale maintenance
 
 Use self-scheduling one-shot timers and own each asynchronous operation before

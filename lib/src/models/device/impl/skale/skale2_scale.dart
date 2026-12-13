@@ -408,7 +408,16 @@ class Skale2Scale implements Scale, DeviceInformationCapable {
     return mantissa * math.pow(10, exponent).toDouble();
   }
 
-  void _parseButtonNotification(List<int> data) {}
+  static const int _tareButton = 0x01;
+
+  void _parseButtonNotification(List<int> data) {
+    if (data.isEmpty || data[0] != _tareButton) return;
+    if (_connectionStateController.value != ConnectionState.connected) return;
+    _log.info('Skale tare button pressed');
+    tare().catchError((Object e) {
+      _log.warning('Skale tare from button failed: $e');
+    });
+  }
 
   @override
   Future<void> startTimer() async {

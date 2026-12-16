@@ -1,0 +1,5 @@
+# Branches on this fork applied, in order, on top of each upstream release.
+# A branch is the commits between its merge-base with upstream main and its tip.
+# Patches already in the release are dropped automatically.
+fork/update-source
+fix/skale-tare-button

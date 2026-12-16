@@ -1,0 +1,347 @@
+name: Fork release
+
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Upstream tag to build (blank = latest stable release)'
+        required: false
+        default: ''
+      force:
+        description: 'Build even if this patch set was already released or reported'
+        type: boolean
+        default: false
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  actions: write
+
+env:
+  UPSTREAM: decentespresso/decaid
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  FLUTTER_VERSION: '3.47.9'
+  SHARDS: '4'
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      upstream_tag: ${{ steps.decide.outputs.upstream_tag }}
+      release_tag: ${{ steps.decide.outputs.release_tag }}
+      fingerprint: ${{ steps.decide.outputs.fingerprint }}
+      build_branch: ${{ steps.decide.outputs.build_branch }}
+      dye2_version: ${{ steps.decide.outputs.dye2_version }}
+    steps:
+      - name: Keep the schedule enabled
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/fork-release.yml/enable"
+
+      - uses: actions/checkout@v7
+        with:
+          path: ci
+
+      - name: Configure git and deploy key
+        env:
+          DEPLOY_KEY: ${{ secrets.FORK_DEPLOY_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          echo "GIT_SSH_COMMAND=ssh -i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes" >> "$GITHUB_ENV"
+          git config --global user.name fork-ci
+          git config --global user.email fork-ci@users.noreply.github.com
+
+      - name: Fetch upstream and patch branches
+        run: |
+          git init -q src
+          cd src
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git remote add origin "git@github.com:$GITHUB_REPOSITORY.git"
+          git fetch -q --tags upstream main
+          grep -v '^\s*#' ../ci/patches.txt | sed '/^$/d' | while read -r b; do
+            git fetch -q origin "refs/heads/$b:refs/remotes/origin/$b"
+          done
+
+      - name: Decide whether to build
+        id: decide
+        env:
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          cd src
+          tag="${INPUT_TAG:-}"
+          if [ -z "$tag" ]; then
+            tag="$(gh release list --repo "$UPSTREAM" --exclude-pre-releases --exclude-drafts \
+              --limit 1 --json tagName -q '.[0].tagName')"
+          fi
+          [ -n "$tag" ] || { echo "No upstream release found" >&2; exit 1; }
+
+          fp_input="$tag=$(git rev-parse "refs/tags/$tag^{commit}")"
+          while read -r b; do
+            fp_input="$fp_input;$b=$(git rev-parse "origin/$b")"
+          done < <(grep -v '^\s*#' ../ci/patches.txt | sed '/^$/d')
+          fp="$(printf '%s' "$fp_input" | sha256sum | cut -c1-16)"
+
+          existing="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName -q '.[].tagName' \
+            | grep -E "^${tag//./\\.}-fork\.[0-9]+$" || true)"
+          last_n="$(printf '%s\n' "$existing" | sed -nE 's/.*-fork\.([0-9]+)$/\1/p' | sort -n | tail -1)"
+          last_n="${last_n:-0}"
+
+          build=true
+          if [ "$FORCE" != "true" ]; then
+            if [ "$last_n" -gt 0 ] && gh release view "$tag-fork.$last_n" --repo "$GITHUB_REPOSITORY" \
+                --json body -q .body | grep -q "fork-fingerprint: $fp"; then
+              echo "$tag with this patch set is already released as $tag-fork.$last_n"
+              build=false
+            elif [ -n "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+                --search "\"fork-fingerprint: $fp\" in:body" --json number -q '.[].number')" ]; then
+              echo "This patch set already has an open blocker issue; not retrying"
+              build=false
+            fi
+          fi
+
+          release_tag="$tag-fork.$((last_n + 1))"
+          {
+            echo "build=$build"
+            echo "upstream_tag=$tag"
+            echo "release_tag=$release_tag"
+            echo "fingerprint=$fp"
+            echo "build_branch=fork-build/$release_tag"
+            echo "dye2_version=$(gh release view --repo decentespresso/dye2 --json tagName -q .tagName)"
+          } >> "$GITHUB_OUTPUT"
+          echo "upstream=$tag release=$release_tag fingerprint=$fp build=$build"
+
+      - name: Apply patches
+        id: assemble
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          cd src
+          if bash ../ci/scripts/assemble.sh "${{ steps.decide.outputs.upstream_tag }}" ../ci/patches.txt ../report.md; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat ../report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report conflict
+        if: steps.assemble.outputs.ok == 'false'
+        env:
+          TAG: ${{ steps.decide.outputs.upstream_tag }}
+          FP: ${{ steps.decide.outputs.fingerprint }}
+        run: |
+          {
+            echo "Applying the patch set to upstream \`$TAG\` failed, so no release was built."
+            echo
+            cat report.md
+            echo
+            echo "Resolve by rebasing the branch onto \`$TAG\` (or upstream main) and pushing it; the next scheduled run retries automatically."
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "<!-- fork-fingerprint: $FP -->"
+          } > issue.md
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Fork build blocked: patch conflict on $TAG" --body-file issue.md
+          exit 1
+
+      - name: Push build branch
+        if: steps.assemble.outputs.ok == 'true'
+        run: |
+          cd src
+          cp ../report.md "$RUNNER_TEMP/report.md"
+          git push -q -f origin "HEAD:refs/heads/${{ steps.decide.outputs.build_branch }}"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.assemble.outputs.ok == 'true'
+        with:
+          name: patch-report
+          path: report.md
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.build_branch }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache: true
+
+      - name: Fetch bundled plugins and stub skins
+        env:
+          DYE2_VERSION: ${{ needs.plan.outputs.dye2_version }}
+        run: |
+          ./scripts/fetch_dye2_plugin.sh
+          ./scripts/fetch_shot_upload_plugin.sh
+          ./scripts/fetch_dcamp_plugin.sh
+          mkdir -p assets/bundled_skins
+          printf '["stub-skin"]\n' > assets/bundled_skins/manifest.json
+          : > assets/bundled_skins/stub-skin.zip
+          flutter pub get
+
+      - name: Analyze
+        if: matrix.shard == 0
+        run: flutter analyze --no-pub
+
+      - name: Test shard
+        run: |
+          QUICKJS_LIB_DIR=$(find "$HOME/.pub-cache/git" -path '*dart_js*/linux/shared' -type d | head -1)
+          LD_LIBRARY_PATH="$QUICKJS_LIB_DIR:${LD_LIBRARY_PATH:-}" \
+            flutter test --no-pub --concurrency=4 \
+            --total-shards "$SHARDS" --shard-index ${{ matrix.shard }}
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.build_branch }}
+          fetch-depth: 0
+
+      - name: Version from upstream main and release tag
+        run: |
+          git fetch -q "https://github.com/$UPSTREAM.git" "+refs/heads/main:refs/remotes/origin/main"
+          git tag -f "${{ needs.plan.outputs.release_tag }}"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+          pub-cache: true
+
+      - name: Fetch bundled plugins
+        env:
+          DYE2_VERSION: ${{ needs.plan.outputs.dye2_version }}
+        run: |
+          flutter pub get
+          ./scripts/fetch_dye2_plugin.sh
+          ./scripts/fetch_shot_upload_plugin.sh
+          ./scripts/fetch_dcamp_plugin.sh
+
+      - name: Build signed APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: decaid-fork
+        run: |
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > android/app/debug.keystore
+          ./flutter_with_commit.sh build apk --release \
+            --dart-define=UPDATE_OWNER="${GITHUB_REPOSITORY%%/*}" \
+            --dart-define=UPDATE_REPO="${GITHUB_REPOSITORY##*/}"
+          rm android/app/debug.keystore
+          out="decaid-android-${{ needs.plan.outputs.release_tag }}.apk"
+          mv build/app/outputs/flutter-apk/app-release.apk "$out"
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "$out" | grep -i "certificate DN"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk
+          path: decaid-android-*.apk
+
+  release:
+    needs: [plan, test, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dl
+          merge-multiple: true
+
+      - name: Tag build commit
+        env:
+          DEPLOY_KEY: ${{ secrets.FORK_DEPLOY_KEY }}
+          BRANCH: ${{ needs.plan.outputs.build_branch }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/deploy_key -o IdentitiesOnly=yes"
+          git init -q r && cd r
+          git remote add origin "git@github.com:$GITHUB_REPOSITORY.git"
+          git fetch -q --depth 1 origin "refs/heads/$BRANCH"
+          git push -q origin "FETCH_HEAD:refs/tags/$TAG"
+          git push -q origin --delete "$BRANCH"
+
+      - name: Publish release
+        env:
+          UPSTREAM_TAG: ${{ needs.plan.outputs.upstream_tag }}
+          TAG: ${{ needs.plan.outputs.release_tag }}
+          FP: ${{ needs.plan.outputs.fingerprint }}
+        run: |
+          {
+            echo "Upstream [$UPSTREAM_TAG](https://github.com/$UPSTREAM/releases/tag/$UPSTREAM_TAG) with these patches:"
+            echo
+            cat dl/report.md
+            echo
+            echo "---"
+            echo
+            gh release view "$UPSTREAM_TAG" --repo "$UPSTREAM" --json body -q .body
+            echo
+            echo "<!-- fork-fingerprint: $FP -->"
+          } > notes.md
+          gh release create "$TAG" dl/decaid-android-*.apk --repo "$GITHUB_REPOSITORY" \
+            --title "Decaid $TAG" --notes-file notes.md --latest
+
+      - name: Close resolved blocker issues
+        run: |
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --search '"Fork build blocked" in:title' \
+            --json number -q '.[].number' | while read -r n; do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" \
+              --comment "Resolved: ${{ needs.plan.outputs.release_tag }} was released."
+          done
+
+  report-failure:
+    needs: [plan, test, build, release]
+    if: failure() && needs.plan.outputs.build == 'true' && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open blocker issue
+        env:
+          TAG: ${{ needs.plan.outputs.release_tag }}
+          FP: ${{ needs.plan.outputs.fingerprint }}
+        run: |
+          {
+            echo "Building \`$TAG\` failed (test: ${{ needs.test.result }}, build: ${{ needs.build.result }}, release: ${{ needs.release.result }}). No release was published."
+            echo
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "If this was a flaky test, re-run the failed jobs. Otherwise fix the patch branch and push it; a changed patch set is retried on the next scheduled run. To retry the same patch set, run the workflow manually with force."
+            echo
+            echo "<!-- fork-fingerprint: $FP -->"
+          } > issue.md
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Fork build blocked: $TAG failed" --body-file issue.md

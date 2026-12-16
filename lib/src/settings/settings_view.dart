@@ -508,7 +508,7 @@ class SettingsView extends StatelessWidget {
                 Navigator.of(dialogContext).pop();
                 await launchUrl(
                   Uri.parse(
-                    'https://github.com/decentespresso/decaid/releases',
+                    'https://github.com/${BuildInfo.updateOwner}/${BuildInfo.updateRepo}/releases',
                   ),
                 );
               },

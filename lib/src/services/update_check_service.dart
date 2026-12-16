@@ -59,8 +59,8 @@ class UpdateCheckService {
   }) : _updater =
            updater ??
            AndroidUpdater(
-             owner: 'decentespresso',
-             repo: 'decaid',
+             owner: BuildInfo.updateOwner,
+             repo: BuildInfo.updateRepo,
              rateLimit: rateLimit,
              credentials: credentials,
            ),
@@ -491,13 +491,13 @@ class UpdateCheckService {
   }
 
   String getReleasesUrl() {
-    return 'https://github.com/decentespresso/decaid/releases';
+    return 'https://github.com/${BuildInfo.updateOwner}/${BuildInfo.updateRepo}/releases';
   }
 
   String? getReleaseUrl([UpdateInfo? update]) {
     final release = update ?? _availableUpdate;
     if (release == null) return null;
-    return 'https://github.com/decentespresso/decaid/releases/tag/${release.tagName}';
+    return 'https://github.com/${BuildInfo.updateOwner}/${BuildInfo.updateRepo}/releases/tag/${release.tagName}';
   }
 
   Future<void> enableAutomaticChecks() async {

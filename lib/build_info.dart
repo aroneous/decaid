@@ -26,5 +26,14 @@ class BuildInfo {
 
   static const bool appStore = bool.fromEnvironment('APP_STORE');
 
+  static const String updateOwner = String.fromEnvironment(
+    'UPDATE_OWNER',
+    defaultValue: 'decentespresso',
+  );
+  static const String updateRepo = String.fromEnvironment(
+    'UPDATE_REPO',
+    defaultValue: 'decaid',
+  );
+
   static String get fullVersion => '$version+$buildNumber';
 }

@@ -194,6 +194,7 @@ jobs:
           ./scripts/fetch_dye2_plugin.sh
           ./scripts/fetch_shot_upload_plugin.sh
           ./scripts/fetch_dcamp_plugin.sh
+          if [ -f scripts/fetch_auto_flow_cal_plugin.py ]; then python3 scripts/fetch_auto_flow_cal_plugin.py; fi
           mkdir -p assets/bundled_skins
           printf '["stub-skin"]\n' > assets/bundled_skins/manifest.json
           : > assets/bundled_skins/stub-skin.zip
